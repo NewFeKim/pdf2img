@@ -147,7 +147,7 @@
   .file-chip .chip-remove:hover { color: var(--danger); background: var(--danger-light); }
 
   /* Limit warning */
-  #limit-warn {
+  #limit-warn, #reject-warn {
     display: none;
     width: 100%;
     max-width: 640px;
@@ -159,6 +159,7 @@
     font-size: 0.82rem;
     color: var(--danger);
     font-weight: 500;
+    overflow-wrap: anywhere;
   }
 
   /* Options */
@@ -303,6 +304,10 @@
   .result-info .filename { font-size: 0.85rem; font-weight: 600; color: var(--text); }
   .result-info .meta     { font-size: 0.75rem; color: var(--text-muted); }
 
+  .result-card.failed { background: var(--danger-light); border-color: #fecaca; }
+  .result-card.failed .result-info { overflow-wrap: anywhere; min-width: 0; }
+  .result-card.failed .meta { color: var(--danger); }
+
   .card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
   .result-card a.btn-dl {
@@ -372,11 +377,12 @@
   <input type="file" id="file-input" accept=".pdf" multiple>
   <div class="drop-icon">📄</div>
   <div class="label">PDF 파일을 드래그하거나 클릭하여 선택</div>
-  <div class="sub">최대 10개 · 각 PDF가 이미지 1장으로 변환됩니다</div>
+  <div class="sub">최대 10개 · 각 PDF가 이미지 1장으로 변환됩니다 (긴 문서는 여러 장으로 분할)</div>
 </div>
 
 <div id="file-list"></div>
 <div id="limit-warn">⚠ PDF는 최대 10개까지만 추가할 수 있습니다.</div>
+<div id="reject-warn"></div>
 
 <div id="options">
   <div class="options-title">변환 옵션</div>
@@ -430,6 +436,7 @@
   const fileInput   = document.getElementById('file-input');
   const fileListEl  = document.getElementById('file-list');
   const limitWarn   = document.getElementById('limit-warn');
+  const rejectWarn  = document.getElementById('reject-warn');
   const btnConvert  = document.getElementById('btn-convert');
   const btnDlAll    = document.getElementById('btn-dl-all');
   const results     = document.getElementById('results');
@@ -452,9 +459,23 @@
     qGroup.style.display = fmtEl.value === 'image/png' ? 'none' : '';
   });
 
+  // MIME은 OS 설정에 따라 비어 있거나 다를 수 있어 확장자도 함께 확인
+  function isPdf(f) {
+    return f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+  }
+
+  function showRejected(files) {
+    const names = files.slice(0, 3).map(f => f.name).join(', ');
+    const more  = files.length > 3 ? ` 외 ${files.length - 3}개` : '';
+    rejectWarn.textContent = files.length ? `⚠ PDF가 아닌 파일은 제외되었습니다: ${names}${more}` : '';
+    rejectWarn.style.display = files.length ? 'block' : 'none';
+  }
+
   // 파일 추가
   function addFiles(newFiles) {
-    const pdfs = Array.from(newFiles).filter(f => f.type === 'application/pdf');
+    const incoming = Array.from(newFiles);
+    const pdfs = incoming.filter(isPdf);
+    showRejected(incoming.filter(f => !isPdf(f)));
     const combined = [...selectedFiles];
     let warned = false;
 
@@ -474,6 +495,7 @@
   function removeFile(idx) {
     selectedFiles.splice(idx, 1);
     limitWarn.style.display = 'none';
+    showRejected([]);
     renderFileList();
     updateConvertBtn();
   }
@@ -486,10 +508,11 @@
       chip.innerHTML = `
         <div class="chip-left">
           <span>📎</span>
-          <span class="chip-name">${f.name}</span>
+          <span class="chip-name"></span>
           <span class="chip-size">${(f.size/1024).toFixed(0)} KB</span>
         </div>
         <button class="chip-remove" title="제거">✕</button>`;
+      chip.querySelector('.chip-name').textContent = f.name;
       chip.querySelector('.chip-remove').addEventListener('click', () => removeFile(i));
       fileListEl.appendChild(chip);
     });
@@ -512,44 +535,151 @@
     fileInput.value = '';  // 같은 파일 재선택 허용
   });
 
-  // PDF 1개 → 병합 이미지 blob 변환
-  async function convertPdf(file, scale, fmt, quality, onProgress) {
-    const arrayBuffer = await file.arrayBuffer();
-    const pdf   = await getDocument({ data: arrayBuffer }).promise;
-    const total = pdf.numPages;
+  // 브라우저 캔버스 한계 (Chromium 기준). 한계가 더 낮은 브라우저는 renderPart 실패 시 더 잘게 나눈다.
+  const MAX_SIDE      = 65535;
+  const MAX_SIDE_WEBP = 16383;
+  const MAX_AREA      = 16384 * 16384;
 
-    const pageCanvases = [];
-    for (let i = 1; i <= total; i++) {
-      onProgress((i - 1) / total * 80, `페이지 ${i}/${total} 렌더링…`);
-      const page     = await pdf.getPage(i);
-      const viewport = page.getViewport({ scale });
-      const canvas   = document.createElement('canvas');
-      canvas.width   = viewport.width;
-      canvas.height  = viewport.height;
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      pageCanvases.push(canvas);
-    }
-
-    onProgress(85, '병합 중…');
-
-    const totalWidth  = Math.max(...pageCanvases.map(c => c.width));
-    const totalHeight = pageCanvases.reduce((sum, c) => sum + c.height, 0);
+  // 연속된 페이지들을 세로로 병합해 blob 생성. 캔버스가 너무 커서 만들 수 없으면 null 반환
+  async function renderPart(part, width, height, fmt, quality, onPage) {
     const merged = document.createElement('canvas');
-    merged.width  = totalWidth;
-    merged.height = totalHeight;
-    const ctx = merged.getContext('2d');
+    merged.width  = width;
+    merged.height = height;
+    try {
+      const ctx = merged.getContext('2d');
+      try {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        // 한계를 넘은 캔버스는 오류 없이 비어 있을 수 있으므로 실제로 칠해졌는지 확인
+        if (ctx.getImageData(width - 1, height - 1, 1, 1).data[3] !== 255) return null;
+      } catch {
+        return null;
+      }
 
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, totalWidth, totalHeight);
-    let y = 0;
-    for (const c of pageCanvases) {
-      ctx.drawImage(c, Math.floor((totalWidth - c.width) / 2), y);
-      y += c.height;
+      let y = 0;
+      for (const { page, viewport, w, h } of part) {
+        onPage(page.pageNumber);
+        const canvas  = document.createElement('canvas');
+        canvas.width  = w;
+        canvas.height = h;
+        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+        ctx.drawImage(canvas, Math.floor((width - w) / 2), y);
+        y += h;
+        canvas.width = canvas.height = 0;  // 메모리 즉시 해제
+      }
+      return await new Promise(res => merged.toBlob(res, fmt, quality));
+    } finally {
+      merged.width = merged.height = 0;
     }
+  }
 
-    onProgress(95, '이미지 생성 중…');
-    const blob = await new Promise(res => merged.toBlob(res, fmt, quality));
-    return { blob, width: merged.width, height: merged.height, pages: total };
+  // PDF 1개 → 병합 이미지 변환. 한 장에 담을 수 없으면 페이지 경계에서 여러 장으로 분할
+  async function convertPdf(file, scale, fmt, quality, onProgress) {
+    const loadingTask = getDocument({ data: await file.arrayBuffer() });
+    try {
+      const pdf     = await loadingTask.promise;
+      const total   = pdf.numPages;
+      const maxSide = fmt === 'image/webp' ? MAX_SIDE_WEBP : MAX_SIDE;
+
+      const pages = [];
+      for (let i = 1; i <= total; i++) {
+        const page = await pdf.getPage(i);
+        let viewport = page.getViewport({ scale });
+        // 한 페이지만으로 한계를 넘으면 그 페이지만 축소
+        const fit = Math.min(
+          1,
+          maxSide / Math.max(viewport.width, viewport.height),
+          Math.sqrt(MAX_AREA / (viewport.width * viewport.height))
+        );
+        if (fit < 1) viewport = page.getViewport({ scale: scale * fit });
+        pages.push({
+          page, viewport, shrunk: fit < 1,
+          w: Math.max(1, Math.floor(viewport.width)),
+          h: Math.max(1, Math.floor(viewport.height)),
+        });
+      }
+
+      const parts = [];
+      let start = 0;
+      let maxPages = total;
+      while (start < total) {
+        let end = start, width = 0, height = 0;
+        while (end < total && end - start < maxPages) {
+          const w = Math.max(width, pages[end].w);
+          const h = height + pages[end].h;
+          if (end > start && (h > maxSide || w * h > MAX_AREA)) break;
+          width = w; height = h; end++;
+        }
+
+        const part = pages.slice(start, end);
+        const blob = await renderPart(part, width, height, fmt, quality,
+          n => onProgress((n - 1) / total * 95, `페이지 ${n}/${total} 렌더링…`));
+        if (!blob) {
+          if (part.length === 1) throw new Error('이미지가 너무 커서 생성할 수 없습니다. 해상도 배율을 낮춰 주세요.');
+          maxPages = Math.floor(part.length / 2);  // 더 적은 페이지로 재시도
+          continue;
+        }
+
+        parts.push({ blob, width, height, from: start + 1, to: end, shrunk: part.some(p => p.shrunk) });
+        start = end;
+      }
+      return { parts, pages: total };
+    } finally {
+      await loadingTask.destroy().catch(() => {});
+    }
+  }
+
+  function describeError(err) {
+    if (err?.name === 'PasswordException')   return '암호로 보호된 PDF는 변환할 수 없습니다.';
+    if (err?.name === 'InvalidPDFException') return '손상되었거나 올바른 PDF 파일이 아닙니다.';
+    return err?.message || '알 수 없는 오류가 발생했습니다.';
+  }
+
+  function addResultCard({ blob, width, height, from, to, shrunk }, filename, pages, split) {
+    const url  = URL.createObjectURL(blob);
+    const card = document.createElement('div');
+    card.className = 'result-card';
+    card.innerHTML = `
+        <img class="result-preview">
+        <div class="card-footer">
+          <div class="result-info">
+            <span class="filename"></span>
+            <span class="meta"></span>
+          </div>
+          <div class="card-actions">
+            <button class="btn-copy">📋 클립보드 복사</button>
+            <a class="btn-dl">⬇ 다운로드</a>
+          </div>
+        </div>`;
+    const range = split ? `전체 ${pages}페이지 중 ${from === to ? from : `${from}–${to}`}페이지` : `${pages}페이지 병합`;
+    const note  = shrunk ? ' · 크기 한계로 일부 페이지 축소' : '';
+    const img   = card.querySelector('.result-preview');
+    img.src = url;
+    img.alt = filename;
+    card.querySelector('.filename').textContent = filename;
+    card.querySelector('.meta').textContent =
+      `${range} · ${width}×${height}px · ${(blob.size/1024).toFixed(0)} KB${note}`;
+    const link = card.querySelector('.btn-dl');
+    link.href = url;
+    link.download = filename;
+    const btnCopy = card.querySelector('.btn-copy');
+    btnCopy.addEventListener('click', () => copyToClipboard(blob, btnCopy));
+    results.appendChild(card);
+  }
+
+  function addErrorCard(name, message) {
+    const card = document.createElement('div');
+    card.className = 'result-card failed';
+    card.innerHTML = `
+        <div class="card-footer">
+          <div class="result-info">
+            <span class="filename"></span>
+            <span class="meta"></span>
+          </div>
+        </div>`;
+    card.querySelector('.filename').textContent = name;
+    card.querySelector('.meta').textContent = `⚠ 변환 실패 — ${message}`;
+    results.appendChild(card);
   }
 
   // 변환 실행
@@ -567,49 +697,43 @@
     const scale   = parseFloat(scaleEl.value);
     const quality = parseInt(qualityEl.value) / 100;
     const ext     = fmt === 'image/jpeg' ? 'jpg' : fmt === 'image/png' ? 'png' : 'webp';
-    const total   = selectedFiles.length;
+    const files   = [...selectedFiles];  // 변환 중 목록이 바뀌어도 영향받지 않도록 복사
+    const total   = files.length;
+    let failed    = 0;
 
     for (let fi = 0; fi < total; fi++) {
-      const file = selectedFiles[fi];
+      const file = files[fi];
       const baseName = file.name.replace(/\.pdf$/i, '');
 
       // 전체 진행률: 각 파일이 (1/total) 구간 차지
       const globalBase = fi / total * 100;
       const globalSlice = 1 / total * 100;
 
-      const { blob, width, height, pages } = await convertPdf(
-        file, scale, fmt, quality,
-        (localPct, msg) => {
-          const global = globalBase + localPct / 100 * globalSlice;
-          setProgress(global, `[${fi+1}/${total}] ${file.name} — ${msg}`);
-        }
-      );
+      try {
+        const { parts, pages } = await convertPdf(
+          file, scale, fmt, quality,
+          (localPct, msg) => {
+            const global = globalBase + localPct / 100 * globalSlice;
+            setProgress(global, `[${fi+1}/${total}] ${file.name} — ${msg}`);
+          }
+        );
 
-      const filename = `${baseName}.${ext}`;
-      resultBlobs.push({ blob, filename });
-      const url = URL.createObjectURL(blob);
-
-      const card = document.createElement('div');
-      card.className = 'result-card';
-      card.innerHTML = `
-        <img class="result-preview" src="${url}" alt="${filename}">
-        <div class="card-footer">
-          <div class="result-info">
-            <span class="filename">${filename}</span>
-            <span class="meta">${pages}페이지 병합 · ${width}×${height}px · ${(blob.size/1024).toFixed(0)} KB</span>
-          </div>
-          <div class="card-actions">
-            <button class="btn-copy">📋 클립보드 복사</button>
-            <a class="btn-dl" href="${url}" download="${filename}">⬇ 다운로드</a>
-          </div>
-        </div>`;
-      card.querySelector('.btn-copy').addEventListener('click', () => copyToClipboard(blob, card.querySelector('.btn-copy')));
-      results.appendChild(card);
+        const split = parts.length > 1;
+        parts.forEach((part, pi) => {
+          const filename = split ? `${baseName}_${pi + 1}.${ext}` : `${baseName}.${ext}`;
+          addResultCard(part, filename, pages, split);
+          resultBlobs.push({ blob: part.blob, filename });
+        });
+      } catch (err) {
+        console.error(err);
+        failed++;
+        addErrorCard(file.name, describeError(err));
+      }
     }
 
-    setProgress(100, `완료 — ${total}개 파일 변환됨`);
+    setProgress(100, `완료 — ${total - failed}개 파일 변환됨${failed ? `, ${failed}개 실패` : ''}`);
     btnConvert.disabled = false;
-    if (total > 1) btnDlAll.style.display = 'block';
+    if (resultBlobs.length > 1) btnDlAll.style.display = 'block';
   });
 
   // 전체 다운로드
