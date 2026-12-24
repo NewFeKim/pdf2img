@@ -147,7 +147,7 @@
   .file-chip .chip-remove:hover { color: var(--danger); background: var(--danger-light); }
 
   /* Limit warning */
-  #limit-warn, #reject-warn {
+  #limit-warn, #reject-warn, #load-error {
     display: none;
     width: 100%;
     max-width: 640px;
@@ -373,6 +373,7 @@
   <p>설치 없이 바로 사용 · 최대 10개 PDF · 파일이 외부 서버로 전송되지 않습니다</p>
 </header>
 
+<div id="load-error"></div>
 <div id="drop-zone">
   <input type="file" id="file-input" accept=".pdf" multiple>
   <div class="drop-icon">📄</div>
@@ -425,10 +426,40 @@
 </footer>
 
 <script type="module">
-  const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.2.67/pdf.min.mjs';
-  const { getDocument, GlobalWorkerOptions } = await import(PDFJS_CDN);
-  GlobalWorkerOptions.workerSrc =
-    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.2.67/pdf.worker.min.mjs';
+  // pdf.js는 저장소에 포함된 파일을 사용 (CDN 의존 없음). 워커에서도 쓰이므로 절대 URL로 만든다.
+  const PDFJS_BASE = new URL('vendor/pdfjs-4.2.67/', document.baseURI).href;
+
+  let pdfjs;
+  try {
+    pdfjs = await import(PDFJS_BASE + 'pdf.min.mjs');
+  } catch (err) {
+    const box = document.getElementById('load-error');
+    box.textContent = location.protocol === 'file:'
+      ? '⚠ 파일을 직접 열면 동작하지 않습니다. 웹 주소로 접속해 주세요.'
+      : '⚠ 변환 기능을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.';
+    box.style.display = 'block';
+    document.getElementById('file-input').disabled = true;
+    throw err;
+  }
+  const { getDocument, GlobalWorkerOptions } = pdfjs;
+  GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.mjs';
+
+  // pdf.js는 requestAnimationFrame으로 렌더링을 이어가는데, 숨은 탭에서는 호출되지 않아 변환이 멈춘다.
+  // 탭 상태와 무관하게 실행되는 MessageChannel로 대체한다. (이 페이지는 rAF를 직접 쓰지 않음)
+  const frameQueue   = new Map();
+  const frameChannel = new MessageChannel();
+  let frameId = 0;
+  frameChannel.port1.onmessage = ({ data: id }) => {
+    const callback = frameQueue.get(id);
+    frameQueue.delete(id);
+    callback?.(performance.now());
+  };
+  window.requestAnimationFrame = callback => {
+    frameQueue.set(++frameId, callback);
+    frameChannel.port2.postMessage(frameId);
+    return frameId;
+  };
+  window.cancelAnimationFrame = id => { frameQueue.delete(id); };
 
   const MAX_FILES = 10;
 
@@ -575,7 +606,13 @@
 
   // PDF 1개 → 병합 이미지 변환. 한 장에 담을 수 없으면 페이지 경계에서 여러 장으로 분할
   async function convertPdf(file, scale, fmt, quality, onProgress) {
-    const loadingTask = getDocument({ data: await file.arrayBuffer() });
+    const loadingTask = getDocument({
+      data: await file.arrayBuffer(),
+      // 글꼴이 포함되지 않은 PDF(특히 한글)의 글자가 사라지지 않도록 문자 매핑과 기본 글꼴 제공
+      cMapUrl: PDFJS_BASE + 'cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: PDFJS_BASE + 'standard_fonts/',
+    });
     try {
       const pdf     = await loadingTask.promise;
       const total   = pdf.numPages;
@@ -632,11 +669,13 @@
   function describeError(err) {
     if (err?.name === 'PasswordException')   return '암호로 보호된 PDF는 변환할 수 없습니다.';
     if (err?.name === 'InvalidPDFException') return '손상되었거나 올바른 PDF 파일이 아닙니다.';
+    if (/fake worker/.test(err?.message))    return '변환 기능을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.';
     return err?.message || '알 수 없는 오류가 발생했습니다.';
   }
 
   function addResultCard({ blob, width, height, from, to, shrunk }, filename, pages, split) {
     const url  = URL.createObjectURL(blob);
+    resultUrls.push(url);
     const card = document.createElement('div');
     card.className = 'result-card';
     card.innerHTML = `
@@ -684,12 +723,15 @@
 
   // 변환 실행
   let resultBlobs = [];  // { blob, filename }
+  let resultUrls  = [];  // 결과 카드가 쓰는 blob URL. 다시 변환할 때 해제
 
   btnConvert.addEventListener('click', async () => {
     if (!selectedFiles.length) return;
     btnConvert.disabled = true;
     btnDlAll.style.display = 'none';
     results.innerHTML = '';
+    resultUrls.forEach(url => URL.revokeObjectURL(url));
+    resultUrls = [];
     resultBlobs = [];
     progressW.style.display = 'block';
 
@@ -740,9 +782,11 @@
   btnDlAll.addEventListener('click', async () => {
     for (const { blob, filename } of resultBlobs) {
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob);
+      a.href = url;
       a.download = filename;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);  // 다운로드가 시작된 뒤 해제
       await new Promise(r => setTimeout(r, 400));
     }
   });
